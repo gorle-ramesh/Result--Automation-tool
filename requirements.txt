@@ -1,6 +1,5 @@
 flask
-selenium
-webdriver-manager
+requests
+beautifulsoup4
 openpyxl
 werkzeug
-gunicorn
