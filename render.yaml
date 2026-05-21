@@ -1,0 +1,8 @@
+services:
+  - type: web
+    name: apsbtet-result-tool
+    runtime: docker
+    plan: free
+    envVars:
+      - key: PYTHON_ENV
+        value: production

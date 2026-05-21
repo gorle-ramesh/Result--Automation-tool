@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>APSBTET Result Automation Tool</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet"/>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet"/>
+  <style>
+    body { background: #f0f4f8; font-family: 'Segoe UI', sans-serif; }
+    .card { border: none; border-radius: 16px; box-shadow: 0 4px 24px rgba(0,0,0,0.10); }
+    .card-header {
+      background: linear-gradient(135deg, #1F4E79, #2E75B6);
+      color: white; border-radius: 16px 16px 0 0 !important;
+      padding: 24px 28px;
+    }
+    .card-header h4 { font-weight: 700; margin: 0; font-size: 1.3rem; }
+    .card-header p  { margin: 4px 0 0; font-size: 0.85rem; opacity: 0.85; }
+    .btn-primary   { background: #2E75B6; border-color: #2E75B6; }
+    .btn-success   { background: #27ae60; border-color: #27ae60; }
+    .progress      { height: 22px; border-radius: 12px; }
+    .progress-bar  { font-size: 0.8rem; font-weight: 600; border-radius: 12px;
+                     transition: width 0.5s ease; }
+    #status-box {
+      background: #1e1e2e; color: #a6e3a1; font-family: monospace;
+      font-size: 0.85rem; border-radius: 10px; padding: 14px 16px;
+      min-height: 60px; max-height: 80px; overflow-y: auto;
+    }
+    .badge-pin  { background: #deeaf1; color: #1F4E79;
+                  font-weight: 600; border-radius: 8px; padding: 4px 12px; }
+    .drop-zone  {
+      border: 2px dashed #2E75B6; border-radius: 12px; padding: 30px;
+      text-align: center; cursor: pointer; background: #f8fbff;
+      transition: background 0.2s;
+    }
+    .drop-zone:hover { background: #deeaf1; }
+    .drop-zone i  { font-size: 2rem; color: #2E75B6; margin-bottom: 8px; }
+    .section-label { font-weight: 600; color: #1F4E79; margin-bottom: 6px; }
+    #download-section { display: none; }
+  </style>
+</head>
+<body>
+<div class="container py-5" style="max-width: 700px;">
+
+  <div class="card">
+    <div class="card-header">
+      <h4><i class="fas fa-graduation-cap me-2"></i>APSBTET Result Automation Tool</h4>
+      <p>Dr Ramesh Gorle, L/ECE, Govt Polytechnic, Narsipatnam</p>
+    </div>
+
+    <div class="card-body p-4">
+
+      <!-- Step 1: Upload -->
+      <div class="mb-4">
+        <div class="section-label"><i class="fas fa-file-excel me-1"></i> Step 1 — Upload Keylist Excel</div>
+        <div class="drop-zone" id="drop-zone" onclick="document.getElementById('file-input').click()">
+          <i class="fas fa-cloud-upload-alt d-block"></i>
+          <div id="drop-label">Click or drag &amp; drop your Excel file here</div>
+          <input type="file" id="file-input" accept=".xlsx,.xls" style="display:none"/>
+        </div>
+        <div class="mt-2" id="pin-info" style="display:none">
+          <span class="badge-pin" id="pin-badge"></span>
+        </div>
+      </div>
+
+      <!-- Step 2: URL -->
+      <div class="mb-4">
+        <div class="section-label"><i class="fas fa-link me-1"></i> Step 2 — Result URL</div>
+        <input type="url" class="form-control" id="url-input"
+               value="https://sbtet.ap.gov.in/APSBTET/gradeWiseResults.do"
+               placeholder="https://sbtet.ap.gov.in/APSBTET/gradeWiseResults.do"/>
+        <div class="form-text">Change only if APSBTET updates the URL.</div>
+      </div>
+
+      <!-- Step 3: Semester -->
+      <div class="mb-4">
+        <div class="section-label"><i class="fas fa-calendar-alt me-1"></i> Step 3 — Select Year / Semester</div>
+        <select class="form-select" id="sem-select">
+          <option>1YEAR</option>
+          <option>2SEM</option>
+          <option>3SEM</option>
+          <option>4SEM</option>
+          <option>5SEM</option>
+        </select>
+      </div>
+
+      <!-- Start Button -->
+      <div class="d-grid mb-4">
+        <button class="btn btn-success btn-lg" id="start-btn" onclick="startExtraction()">
+          <i class="fas fa-play me-2"></i>Start Extraction
+        </button>
+      </div>
+
+      <!-- Progress -->
+      <div class="mb-3">
+        <div class="progress mb-2">
+          <div class="progress-bar progress-bar-striped progress-bar-animated bg-success"
+               id="progress-bar" role="progressbar" style="width:0%">0%</div>
+        </div>
+        <div id="status-box">Waiting to start...</div>
+      </div>
+
+      <!-- Download -->
+      <div id="download-section" class="mt-3 text-center">
+        <div class="alert alert-success">
+          <i class="fas fa-check-circle me-2"></i>
+          Results ready!
+          <a id="download-link" href="#" class="btn btn-primary btn-sm ms-3">
+            <i class="fas fa-download me-1"></i>Download Excel
+          </a>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+</div>
+
+<script>
+  let uploadedFilepath = null;
+  let eventSource      = null;
+
+  // ── Drag & Drop ──────────────────────────────────────
+  const dropZone = document.getElementById("drop-zone");
+  const fileInput = document.getElementById("file-input");
+
+  dropZone.addEventListener("dragover", e => {
+    e.preventDefault(); dropZone.style.background = "#deeaf1";
+  });
+  dropZone.addEventListener("dragleave", () => {
+    dropZone.style.background = "#f8fbff";
+  });
+  dropZone.addEventListener("drop", e => {
+    e.preventDefault();
+    dropZone.style.background = "#f8fbff";
+    if (e.dataTransfer.files.length) uploadFile(e.dataTransfer.files[0]);
+  });
+  fileInput.addEventListener("change", () => {
+    if (fileInput.files.length) uploadFile(fileInput.files[0]);
+  });
+
+  // ── Upload ────────────────────────────────────────────
+  function uploadFile(file) {
+    const label = document.getElementById("drop-label");
+    label.textContent = `Uploading ${file.name}...`;
+    const fd = new FormData();
+    fd.append("file", file);
+
+    fetch("/upload", { method: "POST", body: fd })
+      .then(r => r.json())
+      .then(data => {
+        if (data.error) {
+          label.textContent = "Click or drag & drop your Excel file here";
+          alert("❌ " + data.error);
+        } else {
+          uploadedFilepath = data.filepath;
+          label.textContent = `✅ ${file.name}`;
+          document.getElementById("pin-info").style.display = "block";
+          document.getElementById("pin-badge").textContent =
+            `✅ ${data.pins} PINs detected`;
+        }
+      })
+      .catch(() => alert("Upload failed. Please try again."));
+  }
+
+  // ── Start Extraction ──────────────────────────────────
+  function startExtraction() {
+    if (!uploadedFilepath) {
+      alert("Please upload an Excel file first."); return;
+    }
+    const url = document.getElementById("url-input").value.trim();
+    if (!url) {
+      alert("Please enter the result URL."); return;
+    }
+    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+      alert("URL must start with http:// or https://"); return;
+    }
+
+    document.getElementById("start-btn").disabled  = true;
+    document.getElementById("download-section").style.display = "none";
+    document.getElementById("progress-bar").style.width       = "0%";
+    document.getElementById("progress-bar").textContent       = "0%";
+    document.getElementById("status-box").textContent         = "Starting...";
+
+    fetch("/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        filepath: uploadedFilepath,
+        semester: document.getElementById("sem-select").value,
+        url: url
+      })
+    })
+    .then(r => r.json())
+    .then(data => {
+      if (data.error) {
+        alert("❌ " + data.error);
+        document.getElementById("start-btn").disabled = false;
+      } else {
+        listenProgress();
+      }
+    });
+  }
+
+  // ── SSE Progress ──────────────────────────────────────
+  function listenProgress() {
+    if (eventSource) eventSource.close();
+    eventSource = new EventSource("/progress");
+
+    eventSource.onmessage = function(e) {
+      const d   = JSON.parse(e.data);
+      const pct = d.progress + "%";
+      document.getElementById("progress-bar").style.width   = pct;
+      document.getElementById("progress-bar").textContent   = pct;
+      document.getElementById("status-box").textContent     = d.status;
+
+      if (!d.running) {
+        eventSource.close();
+        document.getElementById("start-btn").disabled = false;
+        if (d.file) {
+          document.getElementById("download-section").style.display = "block";
+          document.getElementById("download-link").href = "/download/" + d.file;
+        }
+        if (d.error) {
+          alert("❌ Error: " + d.error);
+        }
+      }
+    };
+    eventSource.onerror = function() {
+      eventSource.close();
+      document.getElementById("start-btn").disabled = false;
+    };
+  }
+</script>
+</body>
+</html>
