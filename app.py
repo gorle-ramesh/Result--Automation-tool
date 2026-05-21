@@ -5,13 +5,8 @@ import threading
 import os
 import json
 import time
-from selenium import webdriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support.ui import Select, WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.chrome.options import Options
-from webdriver_manager.chrome import ChromeDriverManager
-from selenium.webdriver.chrome.service import Service
+import requests
+from bs4 import BeautifulSoup
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
@@ -20,7 +15,7 @@ OUTPUT_FOLDER = "outputs"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 os.makedirs(OUTPUT_FOLDER, exist_ok=True)
 
-# ── Global state (single-user tool) ──────────────────────
+# ── Global state ──────────────────────────────────────────
 state = {
     "running":     False,
     "progress":    0,
@@ -55,124 +50,132 @@ def to_num(val):
         pass
     return val
 
-# ── Scraper ───────────────────────────────────────────────
+# ── Scraper (requests + BeautifulSoup) ───────────────────
 def fetch_results(pins, semester, url, input_filepath):
     global state
     results = []
 
-    options = Options()
-    options.add_argument("--headless")          # Run hidden (no browser window)
-    options.add_argument("--no-sandbox")
-    options.add_argument("--disable-dev-shm-usage")
-    options.add_argument("--disable-gpu")
-    options.add_argument("--window-size=1920,1080")
+    sem_map = {
+        "1YEAR": "1",
+        "2SEM":  "2",
+        "3SEM":  "3",
+        "4SEM":  "4",
+        "5SEM":  "5",
+    }
+    sem_value = sem_map.get(semester, semester)
 
-    driver = webdriver.Chrome(
-        service=Service("/usr/bin/chromedriver"),
-        options=options
-    )
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) "
+                      "Chrome/120.0.0.0 Safari/537.36",
+        "Referer": url,
+    })
 
+    # ── Initial visit to collect cookies ─────────────────
     try:
-        for i, pin in enumerate(pins):
-            state["status"]   = f"Fetching result for {pin} ({i+1}/{len(pins)})..."
-            state["progress"] = int((i / len(pins)) * 100)
+        session.get(url, timeout=15)
+    except Exception as e:
+        state["status"]  = f"❌ Cannot reach APSBTET site: {e}"
+        state["running"] = False
+        return
 
-            driver.get(url)
-            wait = WebDriverWait(driver, 15)
+    for i, pin in enumerate(pins):
+        state["status"]   = f"Fetching result for {pin} ({i+1}/{len(pins)})..."
+        state["progress"] = int((i / len(pins)) * 100)
 
-            pin_field = wait.until(
-                EC.presence_of_element_located((By.NAME, "aadhar1")))
-            pin_field.clear()
-            pin_field.send_keys(pin)
+        try:
+            payload = {
+                "aadhar1": pin,
+                "sem":     sem_value,
+                "Submit":  "SUBMIT",
+            }
+            resp = session.post(url, data=payload, timeout=20)
+            resp.raise_for_status()
 
-            sem_select = Select(driver.find_element(By.TAG_NAME, "select"))
-            sem_select.select_by_visible_text(semester)
+            soup = BeautifulSoup(resp.text, "html.parser")
 
-            driver.find_element(By.XPATH, "//input[@value='SUBMIT']").click()
-            time.sleep(1)
+            # ── Check for error messages ──────────────────
+            error_tags = soup.find_all(
+                style=lambda s: s and "color:red" in s.replace(" ", "").lower()
+            )
+            error_tags += soup.find_all(class_=lambda c: c and (
+                "error" in c.lower() or "alert" in c.lower()
+            ))
+            for tag in error_tags:
+                txt = tag.get_text(strip=True)
+                if txt and any(k in txt.upper() for k in
+                               ["NOT REGISTERED", "NOT ELIGIBLE", "INVALID"]):
+                    raise Exception(txt)
 
-            try:
-                error_elements = driver.find_elements(
-                    By.XPATH,
-                    "//*[contains(@style,'color:red') or "
-                    "contains(@style,'color: red') or "
-                    "contains(@class,'error') or "
-                    "contains(@class,'alert')]"
-                )
-                for el in error_elements:
-                    txt = el.text.strip()
-                    if txt and ("NOT REGISTERED" in txt.upper() or
-                                "NOT ELIGIBLE"   in txt.upper() or
-                                "INVALID"        in txt.upper()):
-                        raise Exception(txt)
+            # ── Parse result ──────────────────────────────
+            name = branch = grand_total = gpa = result_status = month_year = ""
+            subjects = []
 
-                try:
-                    alert = driver.switch_to.alert
-                    alert_text = alert.text.strip()
-                    alert.accept()
-                    raise Exception(alert_text)
-                except Exception as ae:
-                    if "no such alert" not in str(ae).lower():
-                        raise ae
+            all_rows = soup.select("table tr")
+            for row in all_rows:
+                ths = row.find_all("th")
+                tds = row.find_all("td")
 
-                name = branch = grand_total = gpa = result_status = month_year = ""
-                subjects = []
-                all_rows = driver.find_elements(By.XPATH, "//table//tr")
+                if len(ths) == 1 and len(tds) >= 1:
+                    label = ths[0].get_text(strip=True)
+                    value = tds[0].get_text(strip=True)
 
-                for row in all_rows:
-                    ths = row.find_elements(By.TAG_NAME, "th")
-                    tds = row.find_elements(By.TAG_NAME, "td")
-                    if len(ths) == 1 and len(tds) >= 1:
-                        label = ths[0].text.strip()
-                        value = tds[0].text.strip()
-                        if label == "Name":               name          = value
-                        elif label == "Branch Name":      branch        = value
-                        elif label == "Grand Total":      grand_total   = value
-                        elif label == "GPA":              gpa           = value
-                        elif label == "Result":           result_status = value
-                        elif label == "Month & Year":     month_year    = value
-                        elif re.fullmatch(r'\d{3}', label) and len(tds) >= 7:
-                            subjects.append({
-                                "paper":        label,
-                                "external":     tds[0].text.strip(),
-                                "internal":     tds[1].text.strip(),
-                                "total":        tds[2].text.strip(),
-                                "grade_points": tds[3].text.strip(),
-                                "credits":      tds[4].text.strip(),
-                                "grade":        tds[5].text.strip(),
-                                "sub_result":   tds[6].text.strip(),
-                            })
+                    if   label == "Name":         name          = value
+                    elif label == "Branch Name":  branch        = value
+                    elif label == "Grand Total":  grand_total   = value
+                    elif label == "GPA":          gpa           = value
+                    elif label == "Result":       result_status = value
+                    elif label == "Month & Year": month_year    = value
+                    elif re.fullmatch(r'\d{3}', label) and len(tds) >= 7:
+                        subjects.append({
+                            "paper":        label,
+                            "external":     tds[0].get_text(strip=True),
+                            "internal":     tds[1].get_text(strip=True),
+                            "total":        tds[2].get_text(strip=True),
+                            "grade_points": tds[3].get_text(strip=True),
+                            "credits":      tds[4].get_text(strip=True),
+                            "grade":        tds[5].get_text(strip=True),
+                            "sub_result":   tds[6].get_text(strip=True),
+                        })
 
-                if not name:
-                    raise Exception("Result not available")
+            if not name:
+                raise Exception("Result not available")
 
-                results.append({
-                    "pin": pin, "name": name, "branch": branch,
-                    "grand_total": grand_total, "gpa": gpa,
-                    "result": result_status, "month_year": month_year,
-                    "subjects": subjects
-                })
+            results.append({
+                "pin":         pin,
+                "name":        name,
+                "branch":      branch,
+                "grand_total": grand_total,
+                "gpa":         gpa,
+                "result":      result_status,
+                "month_year":  month_year,
+                "subjects":    subjects
+            })
 
-            except Exception as e:
-                reason = str(e).strip() or "Unknown error"
-                results.append({
-                    "pin": pin, "name": "NOT AVAILABLE", "branch": reason,
-                    "grand_total": "-", "gpa": "-",
-                    "result": "N/A", "month_year": "-", "subjects": []
-                })
-                state["status"] = f"⚠️ {pin} — {reason[:60]}  Skipping..."
-                time.sleep(1)
+        except Exception as e:
+            reason = str(e).strip() or "Unknown error"
+            results.append({
+                "pin":         pin,
+                "name":        "NOT AVAILABLE",
+                "branch":      reason,
+                "grand_total": "-",
+                "gpa":         "-",
+                "result":      "N/A",
+                "month_year":  "-",
+                "subjects":    []
+            })
+            state["status"] = f"⚠️ {pin} — {reason[:60]}  Skipping..."
 
-    finally:
-        driver.quit()
+        time.sleep(0.5)
 
     state["progress"] = 100
     state["status"]   = "✅ Extraction complete! Saving Excel..."
 
     try:
-        output_path = save_to_excel(results, input_filepath, semester)
+        output_path          = save_to_excel(results, input_filepath, semester)
         state["output_file"] = os.path.basename(output_path)
-        state["status"]      = f"✅ Done! File ready to download."
+        state["status"]      = "✅ Done! File ready to download."
     except Exception as ex:
         state["error"]  = str(ex)
         state["status"] = f"❌ Save failed: {ex}"
@@ -197,12 +200,25 @@ def save_to_excel(results, input_filepath, semester):
     output_path = os.path.join(OUTPUT_FOLDER, filename)
     wb          = openpyxl.Workbook()
 
-    HEADER_BG    = "1F4E79"; HEADER_FG = "FFFFFF"
-    SUBHDR_BG    = "2E75B6"; ALT_ROW_BG = "DEEAF1"
-    BORDER_COLOR = "B8CCE4"; FAIL_BG = "FFC7CE"; FAIL_FG = "9C0006"
-    FULL_BG      = "C6EFCE"; FULL_FG = "276221"; NA_BG = "F2F2F2"
-    HDR_FONT = 9; DATA_FONT = 9; SUM_FONT = 10
-    HDR_H1 = 22; HDR_H2 = 16; DATA_H = 15; ROWS_PER_PAGE = 30
+    # ── Colors ────────────────────────────────────────────
+    HEADER_BG    = "1F4E79"
+    HEADER_FG    = "FFFFFF"
+    SUBHDR_BG    = "2E75B6"
+    ALT_ROW_BG   = "DEEAF1"
+    BORDER_COLOR = "B8CCE4"
+    FAIL_BG      = "FFC7CE"
+    FAIL_FG      = "9C0006"
+    FULL_BG      = "C6EFCE"
+    FULL_FG      = "276221"
+    NA_BG        = "F2F2F2"
+
+    HDR_FONT      = 9
+    DATA_FONT     = 9
+    SUM_FONT      = 10
+    HDR_H1        = 22
+    HDR_H2        = 16
+    DATA_H        = 15
+    ROWS_PER_PAGE = 30
 
     def thin_border():
         s = Side(style="thin", color=BORDER_COLOR)
@@ -210,30 +226,34 @@ def save_to_excel(results, input_filepath, semester):
 
     def header_cell(ws, row, col, value, bg=HEADER_BG, fg=HEADER_FG,
                     bold=True, center=True, size=HDR_FONT):
-        c = ws.cell(row=row, column=col, value=value)
+        c           = ws.cell(row=row, column=col, value=value)
         c.font      = Font(name="Calibri", bold=bold, color=fg, size=size)
         c.fill      = PatternFill("solid", start_color=bg)
-        c.alignment = Alignment(horizontal="center" if center else "left",
-                                vertical="center", wrap_text=True)
+        c.alignment = Alignment(
+            horizontal="center" if center else "left",
+            vertical="center", wrap_text=True)
         c.border    = thin_border()
         return c
 
     def data_cell(ws, row, col, value, bold=False, bg=None,
                   fg="000000", center=True, size=DATA_FONT):
-        c = ws.cell(row=row, column=col, value=to_num(value))
+        c           = ws.cell(row=row, column=col, value=to_num(value))
         c.font      = Font(name="Calibri", bold=bold, color=fg, size=size)
         if bg:
             c.fill  = PatternFill("solid", start_color=bg)
-        c.alignment = Alignment(horizontal="center" if center else "left",
-                                vertical="center")
+        c.alignment = Alignment(
+            horizontal="center" if center else "left",
+            vertical="center")
         c.border    = thin_border()
         return c
 
+    # ── Paper codes & ranks ───────────────────────────────
     all_papers = sorted({
         s["paper"]
         for r in results if r["result"] != "N/A"
         for s in r["subjects"]
     })
+
     passed_sorted = sorted(
         [r for r in results if r["result"] == "PASS"],
         key=lambda x: float(x["grand_total"])
@@ -246,10 +266,12 @@ def save_to_excel(results, input_filepath, semester):
         try:    return int(s["total"]) == 100
         except: return False
 
-    # Sheet 1 — Detailed Results
+    # ════════════════════════════════════════════════════
+    # SHEET 1 — Detailed Results
+    # ════════════════════════════════════════════════════
     ws1 = wb.active
-    ws1.title = "Detailed Results"
-    ws1.freeze_panes = "D3"
+    ws1.title            = "Detailed Results"
+    ws1.freeze_panes     = "D3"
     ws1.row_dimensions[1].height = HDR_H1
     ws1.row_dimensions[2].height = HDR_H2
     ws1.print_title_rows = "1:2"
@@ -258,7 +280,7 @@ def save_to_excel(results, input_filepath, semester):
     for ci, h in enumerate(base_headers, 1):
         header_cell(ws1, 1, ci, h)
 
-    col = len(base_headers) + 1
+    col              = len(base_headers) + 1
     paper_start_cols = {}
     for p in all_papers:
         paper_start_cols[p] = col
@@ -279,18 +301,22 @@ def save_to_excel(results, input_filepath, semester):
     for ci in range(1, len(base_headers) + 1):
         ws1.merge_cells(start_row=1, start_column=ci, end_row=2, end_column=ci)
 
+    # ── Data rows ─────────────────────────────────────────
     for i, r in enumerate(results):
         row_num = i + 3
         ws1.row_dimensions[row_num].height = DATA_H
+
         is_na   = r["result"] == "N/A"
         is_pass = r["result"] == "PASS"
         row_bg  = NA_BG if is_na else (ALT_ROW_BG if (i % 2 == 1) else None)
-        sub_map = {s["paper"]: s for s in r["subjects"]}
+
+        sub_map      = {s["paper"]: s for s in r["subjects"]}
         failed_count = sum(1 for s in r["subjects"]
                            if s.get("sub_result", "") == "F")
-        if is_na:      res_bg, res_fg = "BFBFBF", "000000"
-        elif is_pass:  res_bg, res_fg = "C6EFCE", "276221"
-        else:          res_bg, res_fg = "FFC7CE", "9C0006"
+
+        if is_na:     res_bg, res_fg = "BFBFBF", "000000"
+        elif is_pass: res_bg, res_fg = "C6EFCE", "276221"
+        else:         res_bg, res_fg = "FFC7CE", "9C0006"
 
         data_cell(ws1, row_num, 1, i + 1,           bg=row_bg)
         data_cell(ws1, row_num, 2, r["pin"],         bg=row_bg)
@@ -303,15 +329,15 @@ def save_to_excel(results, input_filepath, semester):
         for p in all_papers:
             sc = paper_start_cols[p]
             if p in sub_map and not is_na:
-                s = sub_map[p]
+                s       = sub_map[p]
                 is_fail = s.get("sub_result", "") == "F"
                 is_full = is_full_marks(s)
                 if is_fail:   cbg, cfg = FAIL_BG, FAIL_FG
                 elif is_full: cbg, cfg = FULL_BG, FULL_FG
                 else:         cbg, cfg = row_bg, "000000"
-                data_cell(ws1, row_num, sc,   s["external"],           bg=cbg, fg=cfg)
-                data_cell(ws1, row_num, sc+1, s["internal"],           bg=cbg, fg=cfg)
-                data_cell(ws1, row_num, sc+2, s["total"], bold=is_fail,bg=cbg, fg=cfg)
+                data_cell(ws1, row_num, sc,   s["external"],            bg=cbg, fg=cfg)
+                data_cell(ws1, row_num, sc+1, s["internal"],            bg=cbg, fg=cfg)
+                data_cell(ws1, row_num, sc+2, s["total"], bold=is_fail, bg=cbg, fg=cfg)
                 data_cell(ws1, row_num, sc+3, s.get("sub_result", ""),
                           bold=True, bg=cbg, fg=cfg)
             else:
@@ -327,9 +353,11 @@ def save_to_excel(results, input_filepath, semester):
         data_cell(ws1, row_num, last_col,
                   "-" if is_na else rank_map.get(r["pin"], ""),
                   bold=True, bg=row_bg)
+
         if (i + 1) % ROWS_PER_PAGE == 0 and (i + 1) < len(results):
             ws1.row_breaks.append(Break(id=row_num))
 
+    # ── Column widths ─────────────────────────────────────
     ws1.column_dimensions["A"].width = 5
     ws1.column_dimensions["B"].width = 15
     ws1.column_dimensions["C"].width = 22
@@ -341,13 +369,15 @@ def save_to_excel(results, input_filepath, semester):
         for offset, w in enumerate([6, 5, 6, 5]):
             ws1.column_dimensions[get_column_letter(sc + offset)].width = w
     ws1.column_dimensions[get_column_letter(last_col - 1)].width = 7
-    ws1.column_dimensions[get_column_letter(last_col)].width = 6
+    ws1.column_dimensions[get_column_letter(last_col)].width     = 6
 
-    # Sheet 2 — Overall Class Summary
+    # ════════════════════════════════════════════════════
+    # SHEET 2 — Overall Class Summary
+    # ════════════════════════════════════════════════════
     ws2 = wb.create_sheet("Overall_Class_Summary")
-    ws2.column_dimensions["A"].width = 35
-    ws2.column_dimensions["B"].width = 20
-    ws2.row_dimensions[1].height = 25
+    ws2.column_dimensions["A"].width  = 35
+    ws2.column_dimensions["B"].width  = 20
+    ws2.row_dimensions[1].height      = 25
     header_cell(ws2, 1, 1, "Metric", size=SUM_FONT)
     header_cell(ws2, 1, 2, "Value",  size=SUM_FONT)
 
@@ -370,12 +400,15 @@ def save_to_excel(results, input_filepath, semester):
         data_cell(ws2, ri, 1, label, center=False, size=SUM_FONT)
         data_cell(ws2, ri, 2, val,   bold=True,    size=SUM_FONT)
 
-    # Sheet 3 — Subject Wise Summary
+    # ════════════════════════════════════════════════════
+    # SHEET 3 — Subject Wise Summary
+    # ════════════════════════════════════════════════════
     ws3 = wb.create_sheet("Subject_Wise_Summary")
-    for col_letter, w in zip(["A","B","C","D","E"], [14, 13, 11, 11, 18]):
+    for col_letter, w in zip(["A", "B", "C", "D", "E"], [14, 13, 11, 11, 18]):
         ws3.column_dimensions[col_letter].width = w
     ws3.row_dimensions[1].height = 25
-    for ci, h in enumerate(["Subject","Appeared","Passed","Failed","Pass %"], 1):
+
+    for ci, h in enumerate(["Subject", "Appeared", "Passed", "Failed", "Pass %"], 1):
         header_cell(ws3, 1, ci, h, size=SUM_FONT)
 
     for ri, p in enumerate(all_papers, 2):
@@ -387,6 +420,7 @@ def save_to_excel(results, input_filepath, semester):
         p_failed = appeared - p_passed
         pct      = f"{(p_passed / appeared * 100):.2f} %" if appeared else "0 %"
         ws3.row_dimensions[ri].height = 18
+
         data_cell(ws3, ri, 1, p,        bold=True,           size=SUM_FONT)
         data_cell(ws3, ri, 2, appeared,                      size=SUM_FONT)
         data_cell(ws3, ri, 3, p_passed,                      size=SUM_FONT)
@@ -411,8 +445,8 @@ def upload():
     f = request.files["file"]
     if not f.filename.endswith((".xlsx", ".xls")):
         return jsonify({"error": "Please upload an Excel (.xlsx/.xls) file"}), 400
-    filename  = secure_filename(f.filename)
-    filepath  = os.path.join(UPLOAD_FOLDER, filename)
+    filename = secure_filename(f.filename)
+    filepath = os.path.join(UPLOAD_FOLDER, filename)
     f.save(filepath)
     pins = read_pins_from_excel(filepath)
     if not pins:
@@ -443,8 +477,11 @@ def start():
         return jsonify({"error": "No valid PINs found."}), 400
 
     state.update({
-        "running": True, "progress": 0,
-        "status": "Starting...", "output_file": None, "error": None
+        "running":     True,
+        "progress":    0,
+        "status":      "Starting...",
+        "output_file": None,
+        "error":       None,
     })
 
     threading.Thread(
@@ -458,7 +495,7 @@ def start():
 
 @app.route("/progress")
 def progress():
-    """Server-Sent Events for real-time progress."""
+    """Server-Sent Events for real-time progress updates."""
     def generate():
         while True:
             data = json.dumps({
@@ -483,7 +520,7 @@ def download(filename):
     return send_file(path, as_attachment=True)
 
 
+# ── Run ───────────────────────────────────────────────────
 if __name__ == "__main__":
-    import os
     port = int(os.environ.get("PORT", 5000))
     app.run(debug=False, host="0.0.0.0", port=port)
